@@ -32,6 +32,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) UInt64 callbackCount;
 @property(nonatomic, readonly) UInt64 capturedFrameCount;
 @property(nonatomic, readonly) float peakLevel;
+/// True once any non-zero sample has been captured since the last reset.
+/// Used to prove capture permission before muting other apps.
+@property(nonatomic, readonly) BOOL hasReceivedSignal;
 
 - (BOOL)startCapturingDevice:(AudioObjectID)deviceID
                       format:(AudioStreamBasicDescription)format

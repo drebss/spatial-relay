@@ -32,8 +32,8 @@ final class RelayViewModel: ObservableObject {
         let text: String
     }
 
-    @Published private(set) var spotifyDetail = "Looking for Spotify…"
-    @Published private(set) var spotifyState: CheckState = .warning
+    @Published private(set) var appsDetail = "Looking for audio apps…"
+    @Published private(set) var appsState: CheckState = .warning
     @Published private(set) var outputDetail = "Looking for the current output…"
     @Published private(set) var outputState: CheckState = .warning
     @Published private(set) var message: Message?
@@ -47,7 +47,7 @@ final class RelayViewModel: ObservableObject {
 
     private let coordinator: any AudioRelayControlling
     private let startupQueue = DispatchQueue(
-        label: "com.shevlfs.SpatialRelay.startup",
+        label: "com.spatializeall.app.startup",
         qos: .userInitiated
     )
     private var discovery: RelayDiscovery?
@@ -76,9 +76,9 @@ final class RelayViewModel: ObservableObject {
 
     var canToggleRelay: Bool {
         if isRelaying { return !isBusy }
+        // The tap is global: nothing has to be playing in order to start.
         return !isBusy && !isRefreshing && !terminationCleanupIsRunning && !isReadyToTerminate &&
-            discovery?.outputDevice != nil &&
-            !(discovery?.spotifyProcesses.isEmpty ?? true)
+            discovery?.outputDevice != nil
     }
 
     var latencyLabel: String {
@@ -98,10 +98,10 @@ final class RelayViewModel: ObservableObject {
     }
 
     var menuBarStatusText: String {
-        if isBusy { return "Spatial Relay is changing audio state" }
-        if isRelaying { return "Spatial Relay is active" }
-        if message?.kind == .error { return "Spatial Relay needs attention" }
-        return "Spatial Relay is stopped"
+        if isBusy { return "Spatialize All is changing audio state" }
+        if isRelaying { return "Spatialize All is active" }
+        if message?.kind == .error { return "Spatialize All needs attention" }
+        return "Spatialize All is stopped"
     }
 
     func refresh(preservingError: Bool = false) {
@@ -115,31 +115,6 @@ final class RelayViewModel: ObservableObject {
             stopRelay()
         } else {
             startRelay()
-        }
-    }
-
-    func openSpotify() {
-        guard !isBusy, !isRelaying, !isReadyToTerminate else { return }
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client") else {
-            message = Message(kind: .error, text: "Spotify is not installed in a location macOS can find.")
-            return
-        }
-
-        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, error in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, !self.isRelaying, !self.isBusy, !self.isReadyToTerminate else { return }
-                    if let error {
-                        self.message = Message(kind: .error, text: error.localizedDescription)
-                    } else {
-                        self.refresh()
-                        // Spotify may register its audio process after launch completes.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                            self?.refresh(preservingError: true)
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -166,7 +141,7 @@ final class RelayViewModel: ObservableObject {
         // The serial startup queue gives cleanup strict ordering after a tap
         // creation that may still be waiting for the privacy prompt. AppKit's
         // terminate-later reply keeps the process alive, while leaving the main
-        // actor and menu responsive until Spotify has been safely unmuted.
+        // actor and menu responsive until all apps have been safely unmuted.
         let coordinator = coordinator
         startupQueue.async { [weak self] in
             _ = coordinator.stop()
@@ -245,7 +220,7 @@ final class RelayViewModel: ObservableObject {
             isRelaying = false
             message = Message(
                 kind: .error,
-                text: startFailureMessage(error)
+                text: failureMessage(error)
             )
         }
     }
@@ -286,7 +261,7 @@ final class RelayViewModel: ObservableObject {
         meterLevel = 0
         bufferedMilliseconds = 0
         droppedFrameCount = 0
-        message = Message(kind: .error, text: error.localizedDescription)
+        message = Message(kind: .error, text: failureMessage(error))
         refreshRoute(preservingError: true)
     }
 
@@ -334,16 +309,15 @@ final class RelayViewModel: ObservableObject {
     }
 
     private func apply(_ discovery: RelayDiscovery) {
-        if discovery.spotifyProcesses.isEmpty {
-            spotifyDetail = "Open Spotify and start playback"
-            spotifyState = .unavailable
+        let names = discovery.activeApplicationNames
+        if names.isEmpty {
+            appsDetail = "Any app without built-in Spatial Audio"
         } else {
-            let activeCount = discovery.spotifyProcesses.filter(\.isRunningOutput).count
-            spotifyDetail = activeCount > 0
-                ? "Audio stream detected"
-                : "Waiting for playback"
-            spotifyState = activeCount > 0 ? .ready : .warning
+            let shown = names.prefix(3).joined(separator: ", ")
+            let remaining = names.count - min(names.count, 3)
+            appsDetail = remaining > 0 ? "\(shown) +\(remaining) more" : shown
         }
+        appsState = .ready
 
         if let output = discovery.outputDevice {
             outputDetail = output.name
@@ -358,9 +332,7 @@ final class RelayViewModel: ObservableObject {
         #if !arch(arm64)
         message = Message(kind: .error, text: RelayError.unsupportedMac.localizedDescription)
         #else
-        if discovery.spotifyProcesses.isEmpty {
-            message = Message(kind: .warning, text: "Play a song in Spotify, then refresh to connect.")
-        } else if discovery.outputDevice == nil {
+        if discovery.outputDevice == nil {
             message = Message(kind: .warning, text: "Select an audio output in the macOS Sound menu.")
         } else if let output = discovery.outputDevice, !output.isLikelySpatialAudioHeadphones {
             message = Message(kind: .warning, text: "Select your AirPods in the macOS Sound menu to use Spatial Audio.")
@@ -390,8 +362,8 @@ final class RelayViewModel: ObservableObject {
                         self.apply(discovery)
                     case .failure(let error):
                         self.discovery = nil
-                        self.spotifyDetail = "Could not check Spotify"
-                        self.spotifyState = .unavailable
+                        self.appsDetail = "Could not check running apps"
+                        self.appsState = .unavailable
                         self.outputDetail = "Could not check output"
                         self.outputState = .unavailable
                         self.message = Message(kind: .error, text: error.localizedDescription)
@@ -402,7 +374,7 @@ final class RelayViewModel: ObservableObject {
         }
     }
 
-    private func startFailureMessage(_ error: Error) -> String {
+    private func failureMessage(_ error: Error) -> String {
         let description = error.localizedDescription
         if description.localizedCaseInsensitiveContains("permission") ||
             description.localizedCaseInsensitiveContains("denied") ||
@@ -410,7 +382,7 @@ final class RelayViewModel: ObservableObject {
             description.localizedCaseInsensitiveContains("'perm'") ||
             description.contains("560492391") ||
             description.localizedCaseInsensitiveContains("!hog") {
-            return "\(description) Allow Spatial Relay in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch it."
+            return "\(description) Allow Spatialize All in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch it."
         }
         return description
     }

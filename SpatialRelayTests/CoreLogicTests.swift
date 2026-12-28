@@ -4,92 +4,257 @@ import XCTest
 @testable import SpatialRelay
 
 final class CoreLogicTests: XCTestCase {
-    func testSpotifyProcessMatcherAcceptsMainAppAndHelpers() {
-        XCTAssertTrue(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "com.spotify.client",
-                applicationName: "Spotify"
-            )
-        )
-        XCTAssertTrue(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "com.spotify.client.helper",
-                applicationName: "Spotify Helper (Renderer)"
-            )
-        )
-    }
-
-    func testSpotifyProcessMatcherRejectsUnrelatedAudioApps() {
-        XCTAssertFalse(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "com.apple.Safari",
-                applicationName: "Safari"
-            )
-        )
-        XCTAssertFalse(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "com.example.notspotify",
-                applicationName: "Not Spotify"
-            )
-        )
-        XCTAssertFalse(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "com.example.audio",
-                applicationName: "Spotify"
-            )
+    private func makeProcess(
+        id: AudioObjectID,
+        pid: pid_t,
+        bundleIdentifier: String,
+        owningAppBundleIdentifier: String? = nil,
+        applicationName: String,
+        outputDeviceIDs: [AudioDeviceID] = [],
+        isRunningOutput: Bool = false
+    ) -> AudioProcessInfo {
+        AudioProcessInfo(
+            id: id,
+            pid: pid,
+            bundleIdentifier: bundleIdentifier,
+            owningAppBundleIdentifier: owningAppBundleIdentifier,
+            applicationName: applicationName,
+            outputDeviceIDs: outputDeviceIDs,
+            isRunningOutput: isRunningOutput
         )
     }
 
-    func testSpotifyProcessMatcherUsesNameOnlyWhenBundleIdentifierIsUnavailable() {
-        XCTAssertTrue(
-            SpotifyProcessMatcher.matches(
-                bundleIdentifier: "",
-                applicationName: "Spotify Helper (Renderer)"
-            )
+    // MARK: - Universal tap planning
+
+    func testTapPlannerExcludesOwnProcessAndNativeSpatialProcesses() {
+        let own = makeProcess(
+            id: 10, pid: 501, bundleIdentifier: "com.spatializeall.app",
+            applicationName: "Spatialize All", isRunningOutput: true
+        )
+        let music = makeProcess(
+            id: 11, pid: 502, bundleIdentifier: "com.apple.Music",
+            applicationName: "Music", isRunningOutput: true
+        )
+        let spotify = makeProcess(
+            id: 12, pid: 503, bundleIdentifier: "com.spotify.client",
+            applicationName: "Spotify", isRunningOutput: true
+        )
+        let safariGPU = makeProcess(
+            id: 13, pid: 504, bundleIdentifier: "com.apple.WebKit.GPU",
+            applicationName: "com.apple.WebKit.GPU"
+        )
+        let chromeHelper = makeProcess(
+            id: 14, pid: 505, bundleIdentifier: "com.google.Chrome.helper",
+            owningAppBundleIdentifier: "com.google.Chrome",
+            applicationName: "Google Chrome",
+            outputDeviceIDs: [400],
+            isRunningOutput: true
+        )
+        let cli = makeProcess(
+            id: 15, pid: 506, bundleIdentifier: "",
+            applicationName: "Some CLI tool"
+        )
+
+        let plan = RelayTapPlanner.plan(
+            processes: [spotify, own, music, safariGPU, chromeHelper, cli],
+            ownProcessID: own.id,
+            ownPID: own.pid,
+            ownBundleIdentifier: "com.spatializeall.app"
+        )
+
+        XCTAssertEqual(Set(plan.excludedProcessIDs), [own.id, music.id, safariGPU.id])
+        XCTAssertEqual(Set(plan.capturableProcesses.map(\.id)), [spotify.id, chromeHelper.id, cli.id])
+        XCTAssertEqual(plan.capturableProcesses.map(\.id), [spotify.id, chromeHelper.id, cli.id])
+        XCTAssertEqual(plan.activeCapturableProcesses.map(\.id), [spotify.id, chromeHelper.id])
+
+        XCTAssertTrue(plan.excludedBundleIdentifiers.contains("com.spatializeall.app"))
+        XCTAssertTrue(plan.excludedBundleIdentifiers.contains("com.apple.Music"))
+        XCTAssertTrue(plan.excludedBundleIdentifiers.contains("com.apple.FaceTime"))
+        XCTAssertTrue(plan.excludedBundleIdentifiers.contains("com.apple.WebKit.GPU"))
+        XCTAssertFalse(plan.excludedBundleIdentifiers.contains("com.spotify.client"))
+        XCTAssertFalse(plan.excludedBundleIdentifiers.contains("com.google.Chrome"))
+        XCTAssertEqual(
+            plan.excludedBundleIdentifiers,
+            RelayTapPlanner.normalizedBundleIdentifiers(plan.excludedBundleIdentifiers)
         )
     }
 
-    private let player = AudioProcessInfo(
-        id: 101,
-        pid: 201,
-        bundleIdentifier: "com.spotify.client",
-        applicationName: "Spotify",
-        isRunningOutput: true
-    )
-    private let helper = AudioProcessInfo(
-        id: 102,
-        pid: 202,
-        bundleIdentifier: "com.spotify.client.helper",
-        applicationName: "Spotify Helper (Renderer)",
-        isRunningOutput: false
-    )
+    func testTapPlannerStillExcludesOwnProcessByPIDWhenObjectLookupIsMissing() {
+        let own = makeProcess(
+            id: 10, pid: 501, bundleIdentifier: "com.spatializeall.app",
+            applicationName: "Spatialize All", isRunningOutput: true
+        )
+        let spotify = makeProcess(
+            id: 12, pid: 503, bundleIdentifier: "com.spotify.client",
+            applicationName: "Spotify", isRunningOutput: true
+        )
 
-    func testSpotifyTapUsesSelectedDeviceStreamWithoutMixdown() {
-        let processes = [player, helper]
+        let plan = RelayTapPlanner.plan(
+            processes: [own, spotify],
+            ownProcessID: nil,
+            ownPID: own.pid,
+            ownBundleIdentifier: "com.spatializeall.app"
+        )
+
+        XCTAssertEqual(plan.excludedProcessIDs, [own.id])
+        XCTAssertEqual(plan.capturableProcesses.map(\.id), [spotify.id])
+    }
+
+    func testNativeSpatialExclusionsCoverAppsHelpersAndCallAgents() {
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 1, pid: 1, bundleIdentifier: "com.apple.Music", applicationName: "Music"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 2, pid: 2, bundleIdentifier: "com.apple.Music.Helper",
+            owningAppBundleIdentifier: "com.apple.Music", applicationName: "Music"
+        )))
+        // A helper whose Core Audio bundle ID prefix names a native app is
+        // excluded even when its owning app bundle cannot be resolved.
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 3, pid: 3, bundleIdentifier: "com.apple.Music.Helper", applicationName: "Music Helper"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 4, pid: 4, bundleIdentifier: "com.apple.Safari", applicationName: "Safari"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 5, pid: 5, bundleIdentifier: "com.apple.WebKit.GPU", applicationName: "com.apple.WebKit.GPU"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 6, pid: 6, bundleIdentifier: "com.apple.FaceTime", applicationName: "FaceTime"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 7, pid: 7, bundleIdentifier: "com.apple.avconferenced", applicationName: "avconferenced"
+        )))
+        XCTAssertTrue(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 8, pid: 8, bundleIdentifier: "com.colliderli.iina", applicationName: "IINA"
+        )))
+
+        XCTAssertFalse(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 9, pid: 9, bundleIdentifier: "com.spotify.client", applicationName: "Spotify"
+        )))
+        XCTAssertFalse(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 10, pid: 10, bundleIdentifier: "com.google.Chrome.helper",
+            owningAppBundleIdentifier: "com.google.Chrome", applicationName: "Google Chrome"
+        )))
+        XCTAssertFalse(NativeSpatialAudio.excludes(process: makeProcess(
+            id: 11, pid: 11, bundleIdentifier: "", applicationName: "Unknown"
+        )))
+    }
+
+    func testOutermostApplicationResolvesNestedHelpersToTheOuterApp() {
+        XCTAssertEqual(
+            AppBundlePath.outermostApplication(
+                containing: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/A/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+            ),
+            "/Applications/Google Chrome.app"
+        )
+        XCTAssertEqual(
+            AppBundlePath.outermostApplication(containing: "/Applications/Spotify.app/Contents/MacOS/Spotify"),
+            "/Applications/Spotify.app"
+        )
+        XCTAssertNil(
+            AppBundlePath.outermostApplication(
+                containing: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"
+            )
+        )
+        XCTAssertNil(AppBundlePath.outermostApplication(containing: "relative/path"))
+    }
+
+    func testSharedOutputDeviceSelectionIgnoresIdleProcessesAndRejectsAmbiguity() {
+        let activeA = makeProcess(
+            id: 1, pid: 1, bundleIdentifier: "com.spotify.client",
+            applicationName: "Spotify", outputDeviceIDs: [401], isRunningOutput: true
+        )
+        let activeB = makeProcess(
+            id: 2, pid: 2, bundleIdentifier: "com.google.Chrome.helper",
+            owningAppBundleIdentifier: "com.google.Chrome",
+            applicationName: "Google Chrome", outputDeviceIDs: [401], isRunningOutput: true
+        )
+        let idle = makeProcess(
+            id: 3, pid: 3, bundleIdentifier: "org.videolan.vlc",
+            applicationName: "VLC", outputDeviceIDs: [999], isRunningOutput: false
+        )
+
+        XCTAssertEqual(AudioHardwareClient.sharedOutputDeviceID(processes: [activeA, activeB, idle]), 401)
+        XCTAssertEqual(
+            AudioHardwareClient.sharedOutputDeviceID(processes: [activeA, idle]),
+            401,
+            "Idle processes with stale device lists must not make active routing ambiguous"
+        )
+        XCTAssertNil(AudioHardwareClient.sharedOutputDeviceID(processes: [idle]))
+
+        let otherDeviceB = makeProcess(
+            id: 4, pid: 4, bundleIdentifier: "com.tidal.desktop",
+            applicationName: "TIDAL", outputDeviceIDs: [402], isRunningOutput: true
+        )
+        XCTAssertNil(AudioHardwareClient.sharedOutputDeviceID(processes: [activeA, otherDeviceB]))
+    }
+
+    func testPlayingProcessesMatchOnlyRunningOutputOnTheTapDevice() {
+        let spotifyOnTap = makeProcess(
+            id: 1, pid: 1, bundleIdentifier: "com.spotify.client",
+            applicationName: "Spotify", outputDeviceIDs: [301], isRunningOutput: true
+        )
+        let chromeElsewhere = makeProcess(
+            id: 2, pid: 2, bundleIdentifier: "com.google.Chrome.helper",
+            owningAppBundleIdentifier: "com.google.Chrome",
+            applicationName: "Google Chrome", outputDeviceIDs: [302], isRunningOutput: true
+        )
+        let idleOnTap = makeProcess(
+            id: 3, pid: 3, bundleIdentifier: "org.videolan.vlc",
+            applicationName: "VLC", outputDeviceIDs: [301], isRunningOutput: false
+        )
+
+        let playing = RelayTapPlanner.playingProcesses(
+            throughTapDevice: 301,
+            in: [spotifyOnTap, chromeElsewhere, idleOnTap]
+        )
+        XCTAssertEqual(playing.map(\.id), [spotifyOnTap.id])
+    }
+
+    func testUniversalTapDescriptionIsExclusiveDeviceBoundAndHonorsMuteState() {
         let output = OutputDeviceInfo(
             id: 301,
             uid: "selected-airpods-output",
             name: "AirPods Max",
             sampleRate: 48_000
         )
+        let excludedIDs: [AudioObjectID] = [10, 11]
+        let bundleIDs = ["com.apple.Music", "com.spatializeall.app"]
 
-        // Inspect the description without creating a HAL tap or starting capture.
-        let description = AudioHardwareClient.spotifyTapDescription(
-            processes: processes,
-            outputDevice: output
+        let probe = AudioHardwareClient.tapDescription(
+            excludingProcessIDs: excludedIDs,
+            excludingBundleIdentifiers: bundleIDs,
+            outputDevice: output,
+            muted: false
         )
 
-        XCTAssertEqual(description.deviceUID, output.uid)
-        XCTAssertEqual(description.stream, 0)
+        XCTAssertEqual(probe.name, "Spatialize All")
+        XCTAssertEqual(probe.deviceUID, output.uid)
+        XCTAssertEqual(probe.stream, 0)
         XCTAssertFalse(
-            description.isMixdown,
+            probe.isMixdown,
             "Mixdown selects a different capture path that can glitch on Bluetooth output"
         )
-        XCTAssertFalse(description.isMono)
-        XCTAssertEqual(description.processes, processes.map(\.id))
-        XCTAssertFalse(description.isExclusive, "Only the supplied Spotify processes should be tapped")
-        XCTAssertTrue(description.isPrivate)
-        XCTAssertEqual(description.muteBehavior, .mutedWhenTapped)
+        XCTAssertFalse(probe.isMono)
+        XCTAssertEqual(probe.processes, excludedIDs)
+        XCTAssertTrue(
+            probe.isExclusive,
+            "Every process on the device stream except this relay and native-spatial apps should be tapped"
+        )
+        XCTAssertTrue(probe.isPrivate)
+        XCTAssertEqual(probe.muteBehavior, .unmuted)
+        assertBundleExclusionsIfSupported(probe, expected: bundleIDs)
+
+        let muted = AudioHardwareClient.tapDescription(
+            excludingProcessIDs: excludedIDs,
+            excludingBundleIdentifiers: bundleIDs,
+            outputDevice: output,
+            muted: true
+        )
+        XCTAssertEqual(muted.muteBehavior, .mutedWhenTapped)
+        XCTAssertTrue(muted.isExclusive)
+        XCTAssertEqual(muted.processes, excludedIDs)
     }
 
     func testAirPodsMaxUSBTapKeepsSpatialPlaybackOnDefaultOutput() {
@@ -99,28 +264,24 @@ final class CoreLogicTests: XCTestCase {
             uid: "headphones:output",
             name: "My headphones",
             sampleRate: 48_000,
-            airPodsMaxUSBUID: usbUID
+            hiddenTapDevice: TapDevice(id: 777, uid: usbUID)
         )
 
-        let tap = AudioHardwareClient.spotifyTapDescription(processes: [player], outputDevice: output)
+        let tap = AudioHardwareClient.tapDescription(
+            excludingProcessIDs: [12],
+            excludingBundleIdentifiers: [],
+            outputDevice: output,
+            muted: true
+        )
 
         XCTAssertEqual(tap.deviceUID, usbUID)
         XCTAssertEqual(output.uid, "headphones:output")
         XCTAssertTrue(output.isLikelySpatialAudioHeadphones)
         XCTAssertEqual(tap.stream, 0)
         XCTAssertFalse(tap.isMixdown)
-        XCTAssertEqual(tap.processes, [player.id])
+        XCTAssertEqual(tap.processes, [12])
         XCTAssertEqual(tap.muteBehavior, .mutedWhenTapped)
-    }
-
-    func testSpotifyOutputSelectionIgnoresIdleHelpersAndRejectsAmbiguousDevices() {
-        let selected = AudioHardwareClient.spotifyOutputDeviceID(processes: [helper, player]) { id in
-            id == player.id ? [302] : [301]
-        }
-        XCTAssertEqual(selected, 302)
-        XCTAssertNil(AudioHardwareClient.spotifyOutputDeviceID(processes: [player]) { _ in [301, 302] })
-        XCTAssertNil(AudioHardwareClient.spotifyOutputDeviceID(processes: [player]) { _ in [] })
-        XCTAssertEqual(AudioHardwareClient.spotifyOutputDeviceID(processes: [helper]) { _ in [302] }, 302)
+        XCTAssertTrue(tap.isExclusive)
     }
 
     func testAirPodsOutputDetectionIsCaseInsensitive() {
@@ -141,11 +302,82 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(speakers.isLikelySpatialAudioHeadphones)
     }
 
+    // MARK: - Capture safety and rebuild policies
+
+    func testCaptureSafetyPolicyOnlyTimesOutWhileAudioPlaysWithoutSignal() {
+        XCTAssertEqual(CaptureSafetyPolicy.probeTimeoutMilliseconds, 6_000)
+        XCTAssertEqual(CaptureSafetyPolicy.mutedVerificationTimeoutMilliseconds, 6_000)
+
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: false, isMuted: false, isPlayingThroughTap: true, silentForMilliseconds: 5_999
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: false, isMuted: false, isPlayingThroughTap: true, silentForMilliseconds: 6_000
+            ),
+            .timedOut
+        )
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: false, isMuted: true, isPlayingThroughTap: true, silentForMilliseconds: 6_000
+            ),
+            .timedOut
+        )
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: true, isMuted: false, isPlayingThroughTap: true, silentForMilliseconds: 60_000
+            ),
+            .keepWaiting
+        )
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: false, isMuted: false, isPlayingThroughTap: false, silentForMilliseconds: 60_000
+            ),
+            .keepWaiting,
+            "A quiet Mac with nothing playing must never be treated as a failed capture"
+        )
+        XCTAssertEqual(
+            CaptureSafetyPolicy.action(
+                hasSignal: true, isMuted: true, isPlayingThroughTap: true, silentForMilliseconds: 60_000
+            ),
+            .keepWaiting
+        )
+    }
+
+    func testRebuildPolicyTracksExclusionsAndAlternateTapDeviceOnlyWhileAudioIsActive() {
+        XCTAssertTrue(
+            RelayRebuildPolicy.shouldRebuild(
+                exclusionSetChanged: true, tapDeviceChanged: false, hasActiveCapturableProcess: false
+            )
+        )
+        XCTAssertTrue(
+            RelayRebuildPolicy.shouldRebuild(
+                exclusionSetChanged: false, tapDeviceChanged: true, hasActiveCapturableProcess: true
+            )
+        )
+        XCTAssertFalse(
+            RelayRebuildPolicy.shouldRebuild(
+                exclusionSetChanged: false, tapDeviceChanged: true, hasActiveCapturableProcess: false
+            ),
+            "A paused Mac should not churn the tap when routing metadata changes"
+        )
+        XCTAssertFalse(
+            RelayRebuildPolicy.shouldRebuild(
+                exclusionSetChanged: false, tapDeviceChanged: false, hasActiveCapturableProcess: true
+            )
+        )
+    }
+
     func testOSStatusDescriptionShowsFourCharacterCode() {
         let status = OSStatus(bitPattern: 0x666D743F) // 'fmt?'
         XCTAssertEqual(CoreAudioFailure.describe(status), "'fmt?' / 1718449215")
         XCTAssertEqual(CoreAudioFailure.describe(-50), "-50")
     }
+
+    // MARK: - Renderer recovery and playback policies
 
     func testRendererRecoveryRebasesAtLatestValidOutputTime() {
         let timescale: CMTimeScale = 48_000
@@ -194,40 +426,67 @@ final class CoreLogicTests: XCTestCase {
         )
     }
 
-    func testPlaybackBuffersFortyMillisecondsAndBoundsRecoveryBacklog() {
-        XCTAssertEqual(PlaybackBufferingPolicy.prebufferFrameCount(sampleRate: 48_000), 1_920)
-        XCTAssertEqual(PlaybackBufferingPolicy.prebufferFrameCount(sampleRate: 44_100), 1_764)
-        XCTAssertEqual(
-            PlaybackBufferingPolicy.recoveryDiscardFrameCount(availableFrames: 10_000, sampleRate: 48_000),
-            8_080
+    func testLeadPolicySchedulesAirPodsAtReportedDelayPlusMargin() {
+        // The AirPods Pro output reports 7680 + 512 frames at 48 kHz (170.7 ms).
+        let sample = OutputLatencyInfo(
+            deviceLatencyFrames: 7_680,
+            safetyOffsetFrames: 0,
+            ioBufferFrames: 512,
+            streamLatencyFrames: 0,
+            deviceSampleRate: 48_000,
+            transportType: kAudioDeviceTransportTypeBluetooth
         )
-        XCTAssertEqual(
-            PlaybackBufferingPolicy.recoveryDiscardFrameCount(availableFrames: 1_000, sampleRate: 48_000),
-            0
-        )
+        let plan = PlaybackLeadPolicy.plan(sampleRate: 48_000, latency: sample)
+        XCTAssertEqual(plan.reportedDelayFrames, 8_192)
+        XCTAssertEqual(plan.ioBufferFrames, 512)
+        XCTAssertEqual(plan.targetLeadFrames, 8_192 + 2_880, "Reported delay plus 60 ms margin")
+        XCTAssertEqual(plan.lateFloorFrames, 8_192 + 1_440, "Never enqueue less than 30 ms above reported delay")
+        XCTAssertEqual(plan.launchRingFrames, 512)
+        XCTAssertEqual(plan.holdRingFrames, 512 + 480)
+        XCTAssertEqual(plan.normalTotalFrames, plan.targetLeadFrames + 512)
+        XCTAssertEqual(plan.drainTriggerFrames, plan.normalTotalFrames + 240)
     }
 
-    func testShortAudioBurstStartsAtBoundedWaitWithoutStartingEmptyPlayback() {
-        XCTAssertFalse(
-            PlaybackBufferingPolicy.shouldStartPlayback(
-                enqueuedFrames: 0, targetFrames: 1_920, elapsedMilliseconds: 80
-            )
+    func testLeadPolicyAddsBuiltInCompensationAndScalesSampleRates() {
+        let builtIn = OutputLatencyInfo(
+            deviceLatencyFrames: 1_064,
+            safetyOffsetFrames: 0,
+            ioBufferFrames: 512,
+            streamLatencyFrames: 0,
+            deviceSampleRate: 48_000,
+            transportType: kAudioDeviceTransportTypeBuiltIn
         )
-        XCTAssertFalse(
-            PlaybackBufferingPolicy.shouldStartPlayback(
-                enqueuedFrames: 512, targetFrames: 1_920, elapsedMilliseconds: 79
-            )
+        let plan = PlaybackLeadPolicy.plan(sampleRate: 48_000, latency: builtIn)
+        XCTAssertEqual(plan.reportedDelayFrames, 1_576)
+        XCTAssertEqual(plan.targetLeadFrames, 1_576 + 2_400 + 2_880, "Built-in output needs extra headroom")
+
+        let scaled = PlaybackLeadPolicy.plan(sampleRate: 44_100, latency: builtIn)
+        XCTAssertEqual(scaled.reportedDelayFrames, Int64((Double(1_576) * 44_100 / 48_000).rounded()))
+        XCTAssertEqual(scaled.ioBufferFrames, 470)
+        XCTAssertEqual(scaled.targetLeadFrames, 1_448 + 2_205 + 2_646)
+        XCTAssertEqual(scaled.lateFloorFrames, 1_448 + 2_205 + 1_323)
+    }
+
+    func testLeadPolicyFallsBackToTransportFloorsWhenLatencyIsUnavailable() {
+        let unknown = PlaybackLeadPolicy.plan(sampleRate: 48_000, latency: nil)
+        XCTAssertEqual(unknown.reportedDelayFrames, 0)
+        XCTAssertEqual(unknown.ioBufferFrames, 480)
+        XCTAssertEqual(unknown.targetLeadFrames, 24_000, "Unknown wireless routes keep the 500 ms floor")
+        XCTAssertEqual(unknown.lateFloorFrames, 22_560)
+        XCTAssertEqual(unknown.normalTotalFrames, 24_480)
+
+        let wiredWithoutBuffer = OutputLatencyInfo(
+            deviceLatencyFrames: 200,
+            safetyOffsetFrames: 40,
+            ioBufferFrames: 0,
+            streamLatencyFrames: 0,
+            deviceSampleRate: 48_000,
+            transportType: kAudioDeviceTransportTypeUSB
         )
-        XCTAssertTrue(
-            PlaybackBufferingPolicy.shouldStartPlayback(
-                enqueuedFrames: 512, targetFrames: 1_920, elapsedMilliseconds: 80
-            )
-        )
-        XCTAssertTrue(
-            PlaybackBufferingPolicy.shouldStartPlayback(
-                enqueuedFrames: 1_920, targetFrames: 1_920, elapsedMilliseconds: 0
-            )
-        )
+        let wired = PlaybackLeadPolicy.plan(sampleRate: 48_000, latency: wiredWithoutBuffer)
+        XCTAssertEqual(wired.reportedDelayFrames, 0)
+        XCTAssertEqual(wired.targetLeadFrames, 12_000, "Wired fallback is 250 ms")
+        XCTAssertEqual(wired.ioBufferFrames, 480)
     }
 
     func testRecoveryRecognizesPlaybackWithTwoHundredMillisecondsStillQueued() {
@@ -385,6 +644,8 @@ final class CoreLogicTests: XCTestCase {
         )
     }
 
+    // MARK: - Capture bridge
+
     func testCaptureRingPreservesStereoFramesAndConsumesPeak() throws {
         let bridge = SRAudioCaptureBridge()
         let input: [Float] = [0.25, -0.5, 0.75, -0.125, -0.2, 0.4]
@@ -433,6 +694,20 @@ final class CoreLogicTests: XCTestCase {
 
         XCTAssertEqual(bridge.peakLevel, 0.9, accuracy: 0.0001)
         XCTAssertEqual(bridge.peakLevel, 0, accuracy: 0.0001)
+    }
+
+    func testCaptureBridgeTracksWhetherAnyNonzeroSampleArrived() {
+        let bridge = SRAudioCaptureBridge()
+        XCTAssertFalse(bridge.hasReceivedSignal, "A fresh tap has not proven capture yet")
+
+        bridge.debugEnqueueInterleavedFloat([Float(0), -0.0].withUnsafeBytes { Data($0) })
+        XCTAssertFalse(bridge.hasReceivedSignal, "Silence must not count as proof of capture")
+
+        bridge.debugEnqueueInterleavedFloat([Float(0.25), 0].withUnsafeBytes { Data($0) })
+        XCTAssertTrue(bridge.hasReceivedSignal)
+
+        bridge.reset()
+        XCTAssertFalse(bridge.hasReceivedSignal)
     }
 
     func testCaptureDiscardKeepsNewestFramesWithoutReportingOverflow() throws {
@@ -503,12 +778,42 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(floatArray(from: output.data), expected)
     }
 
+    // MARK: - App identity
+
     func testApplicationBundleContainsStablePrivacyIdentity() {
-        XCTAssertEqual(Bundle.main.bundleIdentifier, "com.shevlfs.SpatialRelay")
-        XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: "NSAudioCaptureUsageDescription"))
+        XCTAssertEqual(Bundle.main.bundleIdentifier, "com.spatializeall.app")
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, "Spatialize All")
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String, "Spatialize All")
+        let usageDescription = Bundle.main.object(forInfoDictionaryKey: "NSAudioCaptureUsageDescription") as? String
+        XCTAssertNotNil(usageDescription)
+        XCTAssertTrue(usageDescription?.contains("Spatialize All") == true)
         XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "CFBundlePackageType") as? String, "APPL")
         XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "CFBundleIconName") as? String, "AppIcon")
         XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool, true)
+    }
+
+    private func assertBundleExclusionsIfSupported(
+        _ description: CATapDescription,
+        expected: [String],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let setter = NSSelectorFromString("setBundleIDs:")
+        guard description.responds(to: setter) else {
+            // Before macOS 26 there are no bundle-ID exclusions; the planner
+            // excludes running native-spatial processes by object ID and the
+            // coordinator rebuilds when that set changes.
+            return
+        }
+        let applied = description.value(forKey: "bundleIDs") as? [String] ?? []
+        XCTAssertEqual(Set(applied), Set(expected), file: file, line: line)
+        XCTAssertEqual(
+            description.value(forKey: "processRestoreEnabled") as? Bool,
+            true,
+            "Excluded apps must stay excluded when they launch or relaunch later",
+            file: file,
+            line: line
+        )
     }
 
     private func floatArray(from data: Data) -> [Float] {
@@ -520,7 +825,7 @@ final class CoreLogicTests: XCTestCase {
 
 final class RelayViewModelTests: XCTestCase {
     @MainActor
-    func testDiscoveryKeepsMainActorResponsiveAndCoalescesRefreshes() async throws {
+    func testDiscoveryKeepsMainActorResponsiveAndStartsWithoutAppsPlaying() async throws {
         let controller = FakeRelayController()
         let gate = RelayOperationGate()
         controller.discoveryGate = gate
@@ -537,7 +842,57 @@ final class RelayViewModelTests: XCTestCase {
 
         gate.release()
         try await waitUntil { viewModel.canToggleRelay }
-        XCTAssertEqual(viewModel.spotifyState, .ready)
+        XCTAssertEqual(viewModel.appsState, .ready)
+        XCTAssertEqual(viewModel.appsDetail, "Any app without built-in Spatial Audio")
+        XCTAssertEqual(viewModel.outputState, .ready)
+        XCTAssertEqual(viewModel.outputDetail, "AirPods Pro")
+        XCTAssertNil(viewModel.message)
+    }
+
+    @MainActor
+    func testAppsSummaryListsPlayingCapturableAppsOncePerApp() async throws {
+        let controller = FakeRelayController()
+        controller.discovery = RelayDiscovery(
+            capturableProcesses: [
+                makeProcess(
+                    id: 1, pid: 11, bundleIdentifier: "com.spotify.client",
+                    applicationName: "Spotify", isRunningOutput: true
+                ),
+                makeProcess(
+                    id: 2, pid: 12, bundleIdentifier: "com.spotify.client.helper",
+                    applicationName: "Spotify", isRunningOutput: true
+                ),
+                makeProcess(
+                    id: 3, pid: 13, bundleIdentifier: "com.google.Chrome.helper",
+                    owningAppBundleIdentifier: "com.google.Chrome",
+                    applicationName: "Google Chrome", isRunningOutput: true
+                ),
+                makeProcess(
+                    id: 4, pid: 14, bundleIdentifier: "org.videolan.vlc",
+                    applicationName: "VLC", isRunningOutput: false
+                )
+            ],
+            outputDevice: OutputDeviceInfo(id: 20, uid: "test-airpods", name: "AirPods Pro", sampleRate: 48_000)
+        )
+        let viewModel = RelayViewModel(coordinator: controller)
+        viewModel.refresh()
+        try await waitUntil { viewModel.canToggleRelay && !viewModel.isRefreshing }
+
+        XCTAssertEqual(viewModel.appsDetail, "Spotify, Google Chrome")
+        XCTAssertEqual(viewModel.appsState, .ready)
+    }
+
+    @MainActor
+    func testStartIsUnavailableWithoutAnOutputDevice() async throws {
+        let controller = FakeRelayController()
+        controller.discovery = RelayDiscovery(capturableProcesses: [], outputDevice: nil)
+        let viewModel = RelayViewModel(coordinator: controller)
+        viewModel.refresh()
+        try await waitUntil { !viewModel.isRefreshing && viewModel.outputState == .unavailable }
+
+        XCTAssertFalse(viewModel.canToggleRelay)
+        XCTAssertEqual(viewModel.outputDetail, "No default output device")
+        XCTAssertEqual(viewModel.message?.kind, .warning)
     }
 
     @MainActor
@@ -620,6 +975,25 @@ final class RelayViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRuntimeCaptureFailureIncludesRecordingPermissionHint() async throws {
+        let controller = FakeRelayController()
+        let viewModel = RelayViewModel(coordinator: controller)
+        viewModel.refresh()
+        try await waitUntil { viewModel.canToggleRelay }
+        viewModel.toggleRelay()
+        try await waitUntil { viewModel.isRelaying }
+
+        let failure = try XCTUnwrap(controller.failureHandler(at: 0))
+        failure(RelayError.audioCaptureNotReceiving)
+        try await waitUntil { !viewModel.isRelaying && viewModel.message?.kind == .error }
+        XCTAssertTrue(
+            viewModel.message?.text.contains("Screen & System Audio Recording") == true,
+            "A capture failure at runtime must tell the user where to restore permission"
+        )
+        try await waitUntil { !viewModel.isRefreshing }
+    }
+
+    @MainActor
     func testTerminationDuringStartupWaitsForCleanupAndIgnoresLateStart() async throws {
         let controller = FakeRelayController()
         let viewModel = RelayViewModel(coordinator: controller)
@@ -696,6 +1070,7 @@ private final class FakeRelayController: AudioRelayControlling, @unchecked Senda
     private var storedStartCount = 0
     private var storedStopCount = 0
     private var storedEvents: [String] = []
+    private var storedDiscovery = FakeRelayController.defaultDiscovery
     private var failureHandlers: [@Sendable (Error) -> Void] = []
     // Gates are set before their operation is submitted to the serial worker queue.
     var discoveryGate: RelayOperationGate?
@@ -707,10 +1082,15 @@ private final class FakeRelayController: AudioRelayControlling, @unchecked Senda
     var stopCount: Int { lock.withLock { storedStopCount } }
     var events: [String] { lock.withLock { storedEvents } }
 
+    var discovery: RelayDiscovery {
+        get { lock.withLock { storedDiscovery } }
+        set { lock.withLock { storedDiscovery = newValue } }
+    }
+
     func discover() throws -> RelayDiscovery {
         lock.withLock { storedDiscoveryCount += 1 }
         discoveryGate?.wait()
-        return Self.discovery
+        return discovery
     }
 
     func start(onFailure: @escaping @Sendable (Error) -> Void) throws -> RelayDiscovery {
@@ -721,7 +1101,7 @@ private final class FakeRelayController: AudioRelayControlling, @unchecked Senda
         }
         startGate?.wait()
         lock.withLock { storedEvents.append("started") }
-        return Self.discovery
+        return discovery
     }
 
     func stop() -> Error? {
@@ -734,7 +1114,12 @@ private final class FakeRelayController: AudioRelayControlling, @unchecked Senda
     }
 
     func metrics() -> RelayMetrics {
-        RelayMetrics(peakLevel: 0, bufferedMilliseconds: 40, droppedFrameCount: 0)
+        RelayMetrics(
+            peakLevel: 0,
+            bufferedMilliseconds: 40,
+            droppedFrameCount: 0,
+            isRelayingAudio: true
+        )
     }
 
     func healthFailure() -> Error? { nil }
@@ -743,16 +1128,28 @@ private final class FakeRelayController: AudioRelayControlling, @unchecked Senda
         lock.withLock { index < failureHandlers.count ? failureHandlers[index] : nil }
     }
 
-    private static let discovery = RelayDiscovery(
-        spotifyProcesses: [
-            AudioProcessInfo(
-                id: 10,
-                pid: 42,
-                bundleIdentifier: "com.spotify.client",
-                applicationName: "Spotify",
-                isRunningOutput: true
-            )
-        ],
+    private static let defaultDiscovery = RelayDiscovery(
+        capturableProcesses: [],
         outputDevice: OutputDeviceInfo(id: 20, uid: "test-airpods", name: "AirPods Pro", sampleRate: 48_000)
+    )
+}
+
+private func makeProcess(
+    id: AudioObjectID,
+    pid: pid_t,
+    bundleIdentifier: String,
+    owningAppBundleIdentifier: String? = nil,
+    applicationName: String,
+    outputDeviceIDs: [AudioDeviceID] = [],
+    isRunningOutput: Bool = false
+) -> AudioProcessInfo {
+    AudioProcessInfo(
+        id: id,
+        pid: pid,
+        bundleIdentifier: bundleIdentifier,
+        owningAppBundleIdentifier: owningAppBundleIdentifier,
+        applicationName: applicationName,
+        outputDeviceIDs: outputDeviceIDs,
+        isRunningOutput: isRunningOutput
     )
 }

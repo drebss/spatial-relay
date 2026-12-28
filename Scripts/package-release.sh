@@ -30,7 +30,7 @@ if [[ "$VERSION" != "$PROJECT_VERSION" ]]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/SpatialRelayRelease.XXXXXX")"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/SpatializeAllRelease.XXXXXX")"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 
 xcodebuild -quiet \
@@ -48,9 +48,9 @@ xcodebuild -quiet \
   build
 
 SOURCE_APP="$DERIVED_DATA_PATH/Build/Products/Release/SpatialRelay.app"
-PACKAGED_APP="$STAGING_DIR/Spatial Relay.app"
+PACKAGED_APP="$STAGING_DIR/Spatialize All.app"
 EXECUTABLE="$SOURCE_APP/Contents/MacOS/SpatialRelay"
-ARCHIVE="$OUTPUT_DIR/SpatialRelay-$VERSION-arm64.zip"
+ARCHIVE="$OUTPUT_DIR/SpatializeAll-$VERSION-arm64.zip"
 CHECKSUM="$ARCHIVE.sha256"
 
 test -d "$SOURCE_APP"
@@ -69,7 +69,7 @@ ditto "$ROOT/LICENSE" "$STAGING_DIR/LICENSE"
 rm -f "$ARCHIVE" "$CHECKSUM"
 (
   cd "$STAGING_DIR"
-  COPYFILE_DISABLE=1 /usr/bin/zip -qry "$ARCHIVE" "Spatial Relay.app" LICENSE
+  COPYFILE_DISABLE=1 /usr/bin/zip -qry "$ARCHIVE" "Spatialize All.app" LICENSE
 )
 
 unzip -t "$ARCHIVE"

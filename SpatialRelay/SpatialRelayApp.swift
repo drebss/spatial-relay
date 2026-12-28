@@ -34,7 +34,7 @@ struct SpatialRelayApp: App {
     var body: some Scene {
         MenuBarExtra {
             ContentView(viewModel: viewModel)
-                .frame(width: 380)
+                .frame(width: 336)
         } label: {
             Image(systemName: viewModel.menuBarSymbolName)
                 .symbolRenderingMode(.monochrome)

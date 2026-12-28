@@ -14,7 +14,7 @@ namespace {
 // More than ten seconds at 48 kHz. This leaves ample headroom for an AirPods
 // spatial-mode hardware reconfiguration without dropping or compressing PCM.
 constexpr UInt32 kRingCapacityFrames = 524288;
-NSString *const kCaptureErrorDomain = @"com.shevlfs.SpatialRelay.AudioCapture";
+NSString *const kCaptureErrorDomain = @"com.spatializeall.app.AudioCapture";
 
 struct CaptureStorage {
     explicit CaptureStorage(UInt32 capacity)
@@ -33,6 +33,7 @@ struct CaptureStorage {
     std::atomic<UInt64> callbacks { 0 };
     std::atomic<UInt64> capturedFrames { 0 };
     std::atomic<UInt32> peakBits { 0 };
+    std::atomic<bool> receivedSignal { false };
     std::atomic<bool> callbackIsRegistered { false };
 
     bool nonInterleaved = false;
@@ -46,6 +47,7 @@ struct CaptureStorage {
         callbacks.store(0, std::memory_order_relaxed);
         capturedFrames.store(0, std::memory_order_relaxed);
         peakBits.store(0, std::memory_order_relaxed);
+        receivedSignal.store(false, std::memory_order_relaxed);
     }
 
     UInt32 available() const noexcept {
@@ -113,6 +115,7 @@ struct CaptureStorage {
             peak = std::max(peak, std::fabs(source[index]));
         }
         publishPeak(std::min(peak, 1.0f));
+        if (peak > 0.0f) receivedSignal.store(true, std::memory_order_relaxed);
         capturedFrames.fetch_add(frames, std::memory_order_relaxed);
         writeCursor.store(write + frames, std::memory_order_release);
     }
@@ -134,6 +137,7 @@ struct CaptureStorage {
         }
 
         publishPeak(std::min(peak, 1.0f));
+        if (peak > 0.0f) receivedSignal.store(true, std::memory_order_relaxed);
         capturedFrames.fetch_add(frames, std::memory_order_relaxed);
         writeCursor.store(write + frames, std::memory_order_release);
     }
@@ -330,6 +334,11 @@ NSError *captureError(NSString *operation, OSStatus status) {
 - (float)peakLevel {
     auto *state = storage(self);
     return state == nullptr ? 0.0f : state->takePeak();
+}
+
+- (BOOL)hasReceivedSignal {
+    auto *state = storage(self);
+    return state != nullptr && state->receivedSignal.load(std::memory_order_relaxed);
 }
 
 - (BOOL)startCapturingDevice:(AudioObjectID)deviceID
