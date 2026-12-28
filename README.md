@@ -13,6 +13,10 @@ Non-spatial apps -> exclusive Core Audio process tap -> stereo Float32 PCM ring 
 
 The app runs in the menu bar and has no Dock icon. Closing its panel does not stop an active relay.
 
+The panel was redesigned to be simpler and Liquid Glass-compatible: a monochrome, neutral-tinted layout with just the app title, the current output, an ellipsis menu for Quit, a live section that appears only while relaying (status, buffered-latency readout, level meter, and hint), and one full-width capsule action button. On macOS 26 and later the button uses the native Liquid Glass style; earlier versions fall back to a bordered capsule. There are no custom colors, decorative chrome, or footer text.
+
+<img src="docs/screenshot.png" width="421" alt="Spatialize All menu-bar panel relaying audio at 242 ms buffered">
+
 ## Requirements
 
 - Apple silicon Mac
